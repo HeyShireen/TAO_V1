@@ -9184,6 +9184,30 @@ function bindSmartImport() {
     return currentLot?.id ? `lot:${currentLot.id}` : null;
   }
 
+  // Delai au-dela duquel le cache de brouillon est considere comme indisponible.
+  // Il s'agit d'une base locale : au-dela, elle ne repondra pas.
+  const IMPORT_DRAFT_TIMEOUT_MS = 3000;
+
+  /**
+   * Garantit qu'une promesse du cache se termine toujours.
+   *
+   * IndexedDB peut rester muet : une ouverture bloquee (meme application
+   * ouverte dans un autre onglet) ne declenche ni `onsuccess` ni `onerror`, et
+   * une transaction peut ne jamais se terminer. La promesse restait alors en
+   * attente pour toujours. Comme l'import attendait le nettoyage du brouillon,
+   * le chargement tournait indefiniment alors que l'import avait REUSSI.
+   */
+  function avecDelaiMax(promesse, etiquette) {
+    let minuteur = null;
+    const limite = new Promise((_, reject) => {
+      minuteur = setTimeout(
+        () => reject(new Error(`Cache d'import indisponible (${etiquette})`)),
+        IMPORT_DRAFT_TIMEOUT_MS
+      );
+    });
+    return Promise.race([promesse, limite]).finally(() => clearTimeout(minuteur));
+  }
+
   function openImportDraftDb() {
     return new Promise((resolve, reject) => {
       if (!window.indexedDB) {
@@ -9199,13 +9223,15 @@ function bindSmartImport() {
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error || new Error('Impossible d\'ouvrir le cache d\'import'));
+      // Une autre fenetre retient une version plus ancienne de la base.
+      req.onblocked = () => reject(new Error('Cache d\'import bloque par un autre onglet'));
     });
   }
 
   async function withImportDraftStore(mode, callback) {
-    const db = await openImportDraftDb();
+    const db = await avecDelaiMax(openImportDraftDb(), 'ouverture');
     try {
-      return await new Promise((resolve, reject) => {
+      return await avecDelaiMax(new Promise((resolve, reject) => {
         const tx = db.transaction(IMPORT_DRAFT_STORE, mode);
         const store = tx.objectStore(IMPORT_DRAFT_STORE);
         let result;
@@ -9219,7 +9245,7 @@ function bindSmartImport() {
         } else {
           result = request;
         }
-      });
+      }), 'transaction');
     } finally {
       db.close();
     }
@@ -10754,8 +10780,11 @@ function bindSmartImport() {
         finalResult = result;
       }
 
-      // Afficher résultat
-      await clearImportDraft();
+      // Afficher résultat.
+      // Le nettoyage du brouillon est volontairement NON attendu : l'import est
+      // deja ecrit en base, et un cache indisponible ne doit pas retarder — ni
+      // pire, empecher — l'affichage du resultat.
+      clearImportDraft().catch((err) => console.warn('Nettoyage brouillon import impossible:', err));
       renderStep3(finalResult);
       step1.classList.add('hidden');
       step2.classList.add('hidden');

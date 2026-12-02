@@ -372,6 +372,36 @@ def offre_en_mise_a_jour_sans_confirmation(app):
     assert not app.page.locator("#delete-confirmation-modal").is_visible()
 
 
+def cache_muet_ne_bloque_pas_l_import(app):
+    """Un IndexedDB qui ne repond jamais ne doit pas figer l'import.
+
+    Signale par un utilisateur le 2 decembre 2026 : « ca charge a l'infini ».
+    Le nettoyage du brouillon etait attendu entre la reponse du serveur et
+    l'affichage du resultat. Une ouverture de base restee muette (cas
+    `onblocked`, non gere) ne resolvait jamais sa promesse : le `finally` qui
+    masque le chargement n'etait jamais atteint, alors que l'import avait
+    REUSSI cote serveur — avec le risque que l'utilisateur relance et importe
+    deux fois.
+    """
+    app.select_files(count=1)
+    app.page.locator("#import-company-new").fill("Entreprise Test")
+    # A partir d'ici, toute ouverture du cache reste sans reponse.
+    app.page.evaluate("""() => {
+      indexedDB.open = () => ({
+        set onupgradeneeded(_) {}, set onsuccess(_) {}, set onerror(_) {}, set onblocked(_) {},
+      });
+    }""")
+    app.page.locator("#import-confirm").click()
+
+    # Borne volontaire : le cache abandonne au bout de 3 s (IMPORT_DRAFT_TIMEOUT_MS).
+    # Exiger moins verifie que l'import ne l'attend pas du tout, et pas seulement
+    # qu'il finit par renoncer.
+    app.page.locator("#import-step-3").wait_for(state="visible", timeout=2000)
+    assert len(app.applied) == 1, "L'import n'a pas atteint le serveur"
+    assert app.page.locator("#global-loader").is_hidden(), "Le chargement tourne encore"
+    assert not app.page.locator("#import-confirm").is_disabled(), "Le bouton d'import est reste bloque"
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -385,7 +415,8 @@ def main():
                          empty_mapping_blocks_batch, removing_file_keeps_owners, header_and_failed_preview,
                          added_file_inherits_original_mapping,
                          confirmation_destructive_au_premier_plan,
-                         offre_en_mise_a_jour_sans_confirmation):
+                         offre_en_mise_a_jour_sans_confirmation,
+                         cache_muet_ne_bloque_pas_l_import):
             app = ImportPreview(browser)
             try:
                 scenario(app)
