@@ -395,6 +395,31 @@ const showDeleteConfirmation = (options = {}) => {
   show('#delete-confirmation-modal');
 };
 
+/**
+ * Cablage du dialogue de confirmation partage.
+ *
+ * Extrait de `bindUI()` pour que le harnais de test puisse cabler CE dialogue
+ * sans recabler toute l'interface : la confirmation d'import s'ouvre par-dessus
+ * la modale d'import, et ce chemin doit etre exerce avec les vrais boutons.
+ */
+function bindDeleteConfirmation() {
+  qs('#delete-confirmation-close')?.addEventListener('click', hideDeleteConfirmation);
+  qs('#delete-confirmation-cancel')?.addEventListener('click', hideDeleteConfirmation);
+  qs('#delete-confirmation-modal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'delete-confirmation-modal') hideDeleteConfirmation();
+  });
+  qs('#delete-confirmation-confirm')?.addEventListener('click', async () => {
+    if (deleteConfirmationCallback && typeof deleteConfirmationCallback === 'function') {
+      const onConfirm = deleteConfirmationCallback;
+      // Neutraliser l'annulation : la fermeture qui suit est une confirmation,
+      // pas un abandon.
+      deleteConfirmationCancelCallback = null;
+      hideDeleteConfirmation();
+      await onConfirm();
+    }
+  });
+}
+
 const hideDeleteConfirmation = () => {
   hide('#delete-confirmation-modal');
   const onCancel = deleteConfirmationCancelCallback;
@@ -6259,9 +6284,36 @@ function recalcQuestionsHeaderOffsets() {
  * @param {{items:number, moeRows:number, offers:number, addedItems:number}|null} impact
  * @returns {Promise<boolean>} true si l'import peut continuer
  */
-function confirmReplaceImport(impact) {
+/**
+ * Confirmation avant un import qui detruit des donnees existantes.
+ *
+ * Le dialogue s'ouvre PAR-DESSUS la modale d'import : sa couche est fixee dans
+ * styles.css (#delete-confirmation-modal), sans quoi il passait derriere et
+ * l'import restait bloque sur une reponse impossible a donner.
+ *
+ * @param {Object} impact - Portee renvoyee par l'apercu (articles, MOE, offres)
+ * @param {Object} contexte - { mode: 'dpgf'|'offer', operation: 'replace'|'update' }
+ */
+function confirmReplaceImport(impact, { mode = 'dpgf', operation = 'replace' } = {}) {
   const items = Number(impact?.items || 0);
   if (!impact || items <= 0) return Promise.resolve(true);
+
+  // Un import d'offre ne touche JAMAIS aux articles de la DPGF : annoncer leur
+  // suppression etait faux et alarmant. En mode « update » (le defaut) rien
+  // n'est supprime, donc il n'y a rien a confirmer.
+  if (mode === 'offer') {
+    if (operation !== 'replace') return Promise.resolve(true);
+    return new Promise((resolve) => {
+      showDeleteConfirmation({
+        title: "Cet import remplace les réponses de cette entreprise",
+        message: "Les réponses déjà enregistrées pour cette entreprise sur ce tour seront remplacées par le contenu du fichier, y compris pour les lignes qui n'y figurent pas. Les articles de la DPGF et les réponses des autres entreprises ne sont pas touchés.",
+        confirmLabel: 'Importer quand même',
+        confirmType: 'danger',
+        onConfirm: () => resolve(true),
+        onCancel: () => resolve(false),
+      });
+    });
+  }
 
   const pluriel = (n, singulier, pluriel_) => `${n} ${n > 1 ? pluriel_ : singulier}`;
   const lignes = [
@@ -10520,7 +10572,10 @@ function bindSmartImport() {
     // sont SUPPRIMÉS, et avec eux les données MOE, les offres et les questions
     // liées (ON DELETE CASCADE). Un mapping validé peut être syntaxiquement
     // correct et sémantiquement faux, donc on montre la portée avant d'agir.
-    if (!(await confirmReplaceImport(importState.preview?.replaceImpact))) return;
+    if (!(await confirmReplaceImport(importState.preview?.replaceImpact, {
+      mode: importState.mode,
+      operation: resolveImportOperation(),
+    }))) return;
 
     // Disable button & show loading state
     confirmBtn.disabled = true;
@@ -12230,22 +12285,7 @@ function bindUI(){
     window.location.href = '/login';
   });
 
-  // Event listeners pour la modal de suppression
-  qs('#delete-confirmation-close')?.addEventListener('click', hideDeleteConfirmation);
-  qs('#delete-confirmation-cancel')?.addEventListener('click', hideDeleteConfirmation);
-  qs('#delete-confirmation-modal')?.addEventListener('click', (e) => {
-    if (e.target.id === 'delete-confirmation-modal') hideDeleteConfirmation();
-  });
-  qs('#delete-confirmation-confirm')?.addEventListener('click', async () => {
-    if (deleteConfirmationCallback && typeof deleteConfirmationCallback === 'function') {
-      const onConfirm = deleteConfirmationCallback;
-      // Neutraliser l'annulation : la fermeture qui suit est une confirmation,
-      // pas un abandon.
-      deleteConfirmationCancelCallback = null;
-      hideDeleteConfirmation();
-      await onConfirm();
-    }
-  });
+  bindDeleteConfirmation();
 
   // Navigation principale
   qsa('.nav-btn').forEach(b => b.addEventListener('click', () => !b.disabled && activateTab(b.dataset.tab)));

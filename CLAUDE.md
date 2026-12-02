@@ -30,7 +30,7 @@ Variables critiques (le démarrage échoue sinon, via `security-init.js`) : `DAT
 - `email.test.js` — envoi d'e-mails ;
 - `rate-limit-store.test.js` — store partagé de rate limiting.
 
-À part : `npm run test:browser` (`tests/import-isolation.browser.py`) exerce l'aperçu multi-offres dans un vrai navigateur, API simulée, **sans serveur ni base** — isolation des réglages par fichier, navigation interrompue, brouillon, retrait d'un fichier, aperçu en échec. Il n'est pas inclus dans `npm test` : il demande Playwright Python et Edge.
+À part : `npm run test:browser` (`tests/import-isolation.browser.py`) exerce l'aperçu multi-offres dans un vrai navigateur, API simulée, **sans serveur ni base** — isolation des réglages par fichier, navigation interrompue, brouillon, retrait d'un fichier, aperçu en échec, et **empilement des modales** (la confirmation destructive doit s'ouvrir au-dessus de la modale d'import, sinon l'import reste bloqué sans message). Il n'est pas inclus dans `npm test` : il demande Playwright Python et Edge.
 
 Reste non couvert : `exports`, `questions/config`, `lots` et le reste du frontend.
 

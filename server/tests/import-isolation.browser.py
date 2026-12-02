@@ -51,6 +51,10 @@ class ImportPreview:
         self.pending = []
         self.preview_requests = []
         self.applied = []
+        # Portee de l'import renvoyee par l'apercu. Vide = lot vierge, donc
+        # aucune confirmation. Elle valait toujours {} ici, si bien que la
+        # confirmation destructive n'etait jamais exercee par les tests.
+        self.replace_impact = {}
 
     def route(self, route):
         request = route.request
@@ -100,7 +104,7 @@ class ImportPreview:
             "sheets": [f"Feuille {index + 1}"], "selectedSheet": f"Feuille {index + 1}",
             "headerRow": header, "headers": [{"index": i, "name": f"Colonne {i}"} for i in range(1, 8)],
             "suggestedMapping": MAPPINGS[index], "previewRows": rows, "totalRows": len(rows),
-            "fileId": f"cache-{index}", "detectedOptionRows": [], "replaceImpact": {},
+            "fileId": f"cache-{index}", "detectedOptionRows": [], "replaceImpact": self.replace_impact,
         })
 
     def load(self):
@@ -109,6 +113,22 @@ class ImportPreview:
         self.page.evaluate("""() => {
           currentLot = {id: 214}; currentRound = {id: 8}; currentProject = {id: 3};
           currentUser = {id: 1, role: 'responsable'}; lotCompanies = [];
+          // Les dialogues partages (confirmation, notification) sont declares a
+          // l'interieur des vues de l'application. Sans authentification ces vues
+          // restent masquees, et un dialogue y serait invisible pour une raison
+          // qui n'existe pas en production. On les demasque pour que
+          // l'empilement des modales soit celui de l'application reelle.
+          for (const sel of ['#delete-confirmation-modal', '#notify-modal']) {
+            let parent = document.querySelector(sel)?.parentElement;
+            while (parent && parent !== document.documentElement) {
+              parent.classList.remove('hidden');
+              parent = parent.parentElement;
+            }
+          }
+          // Cable le dialogue de confirmation partage (et lui seul : `bindUI`
+          // recablerait aussi l'import, doublant chaque gestionnaire). Sans ce
+          // cablage, « Importer quand meme » ne declencherait rien.
+          bindDeleteConfirmation();
           bindSmartImport(); document.querySelector('#open-import-modal').click();
         }""")
         self.page.locator("#import-modal").wait_for(state="visible")
@@ -303,6 +323,55 @@ def added_file_inherits_original_mapping(app):
     assert [params["excludedRows"] for params in app.applied] == [[3], [], []]
 
 
+def confirmation_destructive_au_premier_plan(app):
+    """La confirmation s'ouvre PAR-DESSUS la modale d'import, et pas derriere.
+
+    Regression du 27 novembre 2026 (V2.1.2) : les deux modales partageaient
+    z-index 9999, donc c'est l'ordre du DOM qui tranchait et la modale d'import
+    passait devant. La confirmation etait affichee mais invisible et
+    inatteignable ; l'import restait bloque sans message, sur tout lot
+    contenant deja des articles.
+    """
+    app.replace_impact = {"items": 63, "moeRows": 63, "offers": 0, "addedItems": 0}
+    app.select_files(count=1)
+    app.page.locator("#import-company-new").fill("Entreprise Test")
+    # Mode « remplacer » : c'est le seul cas ou un import d'offre detruit des reponses.
+    app.page.locator("#import-replace-offers").check()
+    app.page.locator("#import-confirm").click()
+
+    confirmation = app.page.locator("#delete-confirmation-modal")
+    confirmation.wait_for(state="visible")
+    dessus = app.page.evaluate("""() => {
+      const bouton = document.querySelector('#delete-confirmation-confirm');
+      const r = bouton.getBoundingClientRect();
+      const el = document.elementFromPoint(Math.floor(r.left + r.width / 2), Math.floor(r.top + r.height / 2));
+      return el === bouton || bouton.contains(el) ? 'confirmation' : (el?.closest('.modal')?.id || el?.tagName);
+    }""")
+    assert dessus == 'confirmation', f"La confirmation est masquee par : {dessus}"
+    assert app.applied == [], "L'import est parti avant la reponse de l'utilisateur"
+
+    app.page.locator("#delete-confirmation-confirm").click()
+    app.page.locator("#import-step-3").wait_for(state="visible")
+    assert len(app.applied) == 1, "La confirmation n'a pas debloque l'import"
+
+
+def offre_en_mise_a_jour_sans_confirmation(app):
+    """Un import d'offre qui ne supprime rien ne pose aucune question.
+
+    Le mode « update » est le defaut cote offre : aucun article, aucune reponse
+    n'est supprime. L'avertissement « les articles de ce lot seront supprimes »
+    y etait a la fois faux et bloquant.
+    """
+    app.replace_impact = {"items": 63, "moeRows": 63, "offers": 120, "addedItems": 3}
+    app.select_files(count=1)
+    app.page.locator("#import-company-new").fill("Entreprise Test")
+    app.page.locator("#import-confirm").click()
+    app.page.locator("#import-step-3").wait_for(state="visible")
+    assert len(app.applied) == 1
+    assert app.applied[0]["importOperation"] == "update"
+    assert not app.page.locator("#delete-confirmation-modal").is_visible()
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -314,7 +383,9 @@ def main():
         browser = p.chromium.launch(executable_path=args.browser, headless=True)
         for scenario in (independent_files, interrupted_navigation, batch_payloads,
                          empty_mapping_blocks_batch, removing_file_keeps_owners, header_and_failed_preview,
-                         added_file_inherits_original_mapping):
+                         added_file_inherits_original_mapping,
+                         confirmation_destructive_au_premier_plan,
+                         offre_en_mise_a_jour_sans_confirmation):
             app = ImportPreview(browser)
             try:
                 scenario(app)

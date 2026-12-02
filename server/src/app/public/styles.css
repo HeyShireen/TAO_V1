@@ -2518,8 +2518,24 @@ td.question-cell-modified.question-cell-validated .question-text-editor {
   padding: 16px;
 }
 
-#notify-modal {
+/* Couches de modales.
+ *
+ * `.modal` vaut 9999 pour TOUTES les modales : a z-index egal, c'est l'ordre
+ * du DOM qui tranche, et le dernier declare passe devant. Deux dialogues sont
+ * par nature ouverts PAR-DESSUS une autre modale (confirmation et
+ * notification) ; declares tot dans index.html, ils se retrouvaient derriere.
+ * Cas reel : la confirmation « cet import remplace le contenu du lot »
+ * s'ouvrait sous la modale d'import, invisible et inatteignable, et l'import
+ * restait bloque en attente d'une reponse impossible a donner.
+ * Ces deux dialogues ont donc leur propre couche, au-dessus des modales.
+ */
+#delete-confirmation-modal {
   z-index: 10000;
+}
+#notify-modal {
+  /* Au-dessus de la confirmation : une erreur doit pouvoir s'afficher
+     par-dessus le dialogue qui l'a declenchee. */
+  z-index: 10001;
 }
 
 .modal.hidden {
