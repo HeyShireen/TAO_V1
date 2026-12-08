@@ -663,9 +663,25 @@ function hexToRgba(hex, alpha) {
   const b = parseInt(h.substring(4,6), 16) || 0;
   return `rgba(${r},${g},${b},${alpha})`;
 }
-/** Apply unanswered style to a DOM cell: border-left solid + transparent bg */
+/**
+ * Couleur « article sans réponse » à appliquer, ou '' quand la case « Poser
+ * ces questions » de cette catégorie est décochée : la grille de saisie ne
+ * doit pas garder un marquage que le comparatif et les exports n'affichent
+ * plus.
+ */
+function couleurSansReponseActive() {
+  if (!effectiveAskQuestions().ask_questions_unanswered) return '';
+  return unansweredConfig.color || '';
+}
+
+/**
+ * Apply unanswered style to a DOM cell: border-left solid + transparent bg.
+ * Sans couleur, le marquage est RETIRÉ : les cellules de la grille sont
+ * réutilisées d'un recalcul à l'autre, un simple `return` laisserait la
+ * teinte précédente en place.
+ */
 function applyUnansweredStyle(td, color) {
-  if (!color) return;
+  if (!color) { removeUnansweredStyle(td); return; }
   td.style.setProperty('border-left', `3px solid ${color}`, 'important');
   td.style.setProperty('background-color', hexToRgba(color, 0.15), 'important');
 }
@@ -770,10 +786,53 @@ function readThresholdInput(metrique, niveau, defaut) {
 }
 
 /**
+ * Cases « Poser ces questions » EFFECTIVES d'un lot (cascade lot -> projet ->
+ * tout activé), telles que le serveur les résout.
+ *
+ * Elles ne commandent pas seulement la génération des fiches : une catégorie
+ * décochée ne doit plus être coloriée, ni dans le comparatif, ni dans l'onglet
+ * questions, ni dans les exports.
+ */
+function effectiveAskQuestions(lotId = currentLot?.id) {
+  const lotRow =
+    seuilsEffectifsParLot.get(String(lotId)) ||
+    (globalLotThresholds?.lots || []).find(
+      (l) => String(l.lot_id ?? l.id) === String(lotId)
+    );
+  const projet = globalLotThresholds?.question_config || null;
+  const out = {};
+  for (const champ of ASK_QUESTION_FIELD_KEYS) {
+    const valeurLot = lotRow?.[champ];
+    const valeur = typeof valeurLot === 'boolean' ? valeurLot : projet?.[champ];
+    out[champ] = valeur !== false;
+  }
+  return out;
+}
+
+/**
+ * Seuils à utiliser pour COLORIER : les seuils effectifs, mais `null` pour une
+ * métrique dont la case « Poser ces questions » est décochée — `deviationClass`
+ * ne rend alors aucune classe, et la légende masque la ligne. Les deux
+ * booléens accompagnent les cas particuliers (sans réponse, unité incohérente)
+ * jusque dans le comparatif des options, qui reçoit cet objet tel quel.
+ */
+function deviationThresholdsForColoring(lotId = currentLot?.id) {
+  const seuils = effectiveDeviationThresholds(lotId);
+  const ask = effectiveAskQuestions(lotId);
+  return {
+    qty: ask.ask_questions_qty ? seuils.qty : null,
+    price: ask.ask_questions_price ? seuils.price : null,
+    amount: ask.ask_questions_amount ? seuils.amount : null,
+    unanswered: ask.ask_questions_unanswered,
+    unitMismatch: ask.ask_questions_unit_mismatch,
+  };
+}
+
+/**
  * Seuils d'écart tels qu'ils sont SAISIS dans les champs de configuration.
  * Réservé à la légende de l'onglet de configuration, pour qu'elle suive la
  * frappe. Toute vue qui affiche des données doit utiliser
- * effectiveDeviationThresholds().
+ * deviationThresholdsForColoring().
  */
 function readDeviationThresholdsFromDom() {
   const pour = (m) => ({
@@ -782,7 +841,16 @@ function readDeviationThresholdsFromDom() {
     high: readThresholdInput(m, 'high', SEUILS_ECART_DEFAUT.high),
     veryHigh: readThresholdInput(m, 'very-high', SEUILS_ECART_DEFAUT.veryHigh),
   });
-  return { qty: pour('qty'), price: pour('price'), amount: pour('amount') };
+  // Les cases à cocher sont dans le même panneau que les seuils : la légende de
+  // la configuration suit donc aussi le décochage, avant enregistrement.
+  const ask = readAskQuestionFlagsFromLotDom();
+  return {
+    qty: ask.ask_questions_qty ? pour('qty') : null,
+    price: ask.ask_questions_price ? pour('price') : null,
+    amount: ask.ask_questions_amount ? pour('amount') : null,
+    unanswered: ask.ask_questions_unanswered,
+    unitMismatch: ask.ask_questions_unit_mismatch,
+  };
 }
 
 /** Écart en %, signé : positif = l'entreprise est au-dessus de la MOE. */
@@ -831,18 +899,26 @@ function buildDeviationLegendHtml(thresholds) {
   };
 
   const couleurSansReponse = unansweredConfig.color || '#ffc107';
-  const specials = `
-    <div class="ecart-legend-row ecart-legend-special">
-      <span class="ecart-legend-metric">Cas particuliers</span>
+  // Un cas particulier décoché n'est plus colorié : il quitte aussi la légende,
+  // qui annoncerait sinon une couleur absente des tableaux.
+  const casParticuliers = [
+    thresholds?.unanswered === false ? '' : `
       <span class="ecart-legend-item">
         <span class="ecart-legend-swatch" style="border-left:3px solid ${escapeHtml(couleurSansReponse)};background:${hexToRgba(couleurSansReponse, 0.15)}"></span>
         <span class="ecart-legend-range">${escapeHtml(unansweredConfig.comment || 'Article sans réponse')}</span>
-      </span>
+      </span>`,
+    thresholds?.unitMismatch === false ? '' : `
       <span class="ecart-legend-item">
         <span class="ecart-legend-swatch unit-mismatch-cell"></span>
         <span class="ecart-legend-range">Unité différente de la MOE</span>
-      </span>
-    </div>`;
+      </span>`,
+  ].filter(Boolean).join('');
+  const specials = casParticuliers
+    ? `
+    <div class="ecart-legend-row ecart-legend-special">
+      <span class="ecart-legend-metric">Cas particuliers</span>${casParticuliers}
+    </div>`
+    : '';
 
   return `
     <div class="ecart-legend-title">Légende des écarts par rapport à la MOE</div>
@@ -851,7 +927,7 @@ function buildDeviationLegendHtml(thresholds) {
 }
 
 /** Rend la légende dans tous les conteneurs présents (questions, comparatif). */
-function renderDeviationLegends(thresholds = effectiveDeviationThresholds()) {
+function renderDeviationLegends(thresholds = deviationThresholdsForColoring()) {
   const html = buildDeviationLegendHtml(thresholds);
   for (const sel of ['#questions-legend', '#compare-legend']) {
     const el = qs(sel);
@@ -894,15 +970,22 @@ function applyCompanyColumnStyle(el, cid, strong = false) {
 }
 
 function updateSheetLegend() {
+  // Catégorie décochée : la grille n'affiche plus ce marquage, la pastille
+  // disparaît donc aussi.
+  const couleurSansReponse = couleurSansReponseActive();
   const unansweredSwatch = qs('#sheet-legend-unanswered-swatch');
   if (unansweredSwatch) {
-    const c = unansweredConfig.color || '#ffc107';
+    const c = couleurSansReponse || '#ffc107';
     unansweredSwatch.style.borderLeft = `3px solid ${c}`;
     unansweredSwatch.style.background = hexToRgba(c, 0.15);
   }
   const unansweredLabel = qs('#sheet-legend-unanswered-label');
   if (unansweredLabel) {
     unansweredLabel.textContent = unansweredConfig.comment || 'Article sans réponse';
+  }
+  const unansweredChip = unansweredSwatch?.closest('.sheet-legend-chip');
+  if (unansweredChip) {
+    unansweredChip.style.display = couleurSansReponse ? '' : 'none';
   }
 
   const unexpectedSwatch = qs('#sheet-legend-unexpected-swatch');
@@ -4058,6 +4141,22 @@ async function autoSaveProjectQuestionConfig() {
     await api(url, { method: 'PUT', body });
     unansweredConfig.comment = body.unanswered_comment;
     unansweredConfig.color = body.unanswered_color;
+    // Les cases « Poser ces questions » décident aussi des couleurs : le cache
+    // des valeurs effectives du lot doit être vidé, sinon les tableaux
+    // continuent de colorier une catégorie que l'on vient de décocher.
+    invalidateLotThresholdsCache();
+    if (currentLot) await ensureLotThresholds(currentLot.id);
+    if (globalLotThresholds?.question_config) {
+      Object.assign(globalLotThresholds.question_config, readAskQuestionFlagsFromLotDom());
+    }
+    renderDeviationLegends();
+    // Les vues déjà affichées sont recoloriées sans attendre une navigation.
+    if (!qs('#compare-view')?.classList.contains('hidden')) {
+      refreshCompare().catch(err => console.error('Recoloriage comparatif:', err));
+    }
+    if (!qs('#subtab-questions-editor')?.classList.contains('hidden') && currentLot) {
+      loadQuestionsEditor({ silent: true });
+    }
     // Re-render the sheet to apply updated unanswered styles
     for (let r = 0; r < sheetRows.length; r++) recalcRowAmountsRow(r);
     showSaveStatus('#save-thresholds', 'saved');
@@ -4146,6 +4245,20 @@ async function saveProjectQuestionConfig(){
     await api(url, { method: 'PUT', body, showLoader: false });
     unansweredConfig.comment = body.unanswered_comment;
     unansweredConfig.color = body.unanswered_color;
+    // Mêmes effets de bord que l'autosave : les cases décochées éteignent des
+    // couleurs, le cache des valeurs effectives doit suivre.
+    invalidateLotThresholdsCache();
+    if (currentLot) await ensureLotThresholds(currentLot.id);
+    if (globalLotThresholds?.question_config) {
+      Object.assign(globalLotThresholds.question_config, readAskQuestionFlagsFromLotDom());
+    }
+    renderDeviationLegends();
+    if (!qs('#compare-view')?.classList.contains('hidden')) {
+      refreshCompare().catch(err => console.error('Recoloriage comparatif:', err));
+    }
+    if (!qs('#subtab-questions-editor')?.classList.contains('hidden') && currentLot) {
+      loadQuestionsEditor({ silent: true });
+    }
     for (let r = 0; r < sheetRows.length; r++) recalcRowAmountsRow(r);
     showNotify({ title: 'Succès', message: 'Configuration sauvegardée', type: 'success' });
   } catch (err) {
@@ -4380,6 +4493,16 @@ async function saveGlobalLotThresholds() {
     });
     globalLotThresholds = { ...(globalLotThresholds || {}), global_thresholds, question_config };
     invalidateLotThresholdsCache();
+    // Les cases « Poser ces questions » du panneau projet commandent aussi les
+    // couleurs : légende et vues ouvertes suivent immédiatement.
+    if (currentLot) await ensureLotThresholds(currentLot.id);
+    renderDeviationLegends();
+    if (!qs('#compare-view')?.classList.contains('hidden')) {
+      refreshCompare().catch(err => console.error('Recoloriage comparatif:', err));
+    }
+    if (!qs('#subtab-questions-editor')?.classList.contains('hidden') && currentLot) {
+      loadQuestionsEditor({ silent: true });
+    }
     showSaveStatus('#save-global-thresholds', 'saved');
   } catch (err) {
     console.error('Erreur sauvegarde seuils globaux:', err);
@@ -5700,8 +5823,18 @@ function renderQuestionsEditorTable(lotData, questionsData) {
   // Seuils et classement des écarts : helpers partagés avec le comparatif, pour
   // que les deux vues ne puissent plus diverger. Les noms locaux sont conservés,
   // ils sont utilisés en de nombreux endroits dans cette fonction.
-  const thresholds = effectiveDeviationThresholds();
+  const thresholds = deviationThresholdsForColoring();
   const getDeviationClass = deviationClass;
+  // Cases « Poser ces questions » décochées : la cellule garde sa place et sa
+  // valeur, mais perd sa couleur.
+  const unansweredCellClass = thresholds.unanswered ? 'ecart-unanswered' : '';
+  const unansweredCellStyle = thresholds.unanswered
+    ? unansweredStyleStr(unansweredConfig.color)
+    : '';
+  const unansweredCellTitle = thresholds.unanswered && unansweredConfig.comment
+    ? ` title="${escapeHtml(unansweredConfig.comment)}"`
+    : '';
+  const unitMismatchCellClass = thresholds.unitMismatch ? 'unit-mismatch-cell' : '';
   
   if (!lotData.items || lotData.items.length === 0) {
     tbody.innerHTML = '<tr><td colspan="20" style="text-align:center;padding:40px;color:var(--muted)">Aucune donnée disponible</td></tr>';
@@ -6082,15 +6215,15 @@ function renderQuestionsEditorTable(lotData, questionsData) {
         ? itemOffers.find(o => Number(o.company_id) === selectedCompanyId)
         : null;
       const targetHighlightClass = targetCompany ? ' target-company-highlight' : '';
-      const unansweredStyle = unansweredStyleStr(unansweredConfig.color);
-      const unansweredTitle = unansweredConfig.comment ? ` title="${escapeHtml(unansweredConfig.comment)}"` : '';
+      const unansweredStyle = unansweredCellStyle;
+      const unansweredTitle = unansweredCellTitle;
       const selectedCommentBadge = selectedOffer
         ? offerCommentBadgeHtml(selectedOffer.comment, selectedOffer.color, selectedOffer.name)
         : '';
 
       if (showCompanyUnits) {
         const unitCellClass = selectedOffer?.unitMismatchInfo?.hasMismatch
-          ? `unit-mismatch-cell questions-group-start${targetHighlightClass}`
+          ? `${unitMismatchCellClass} questions-group-start${targetHighlightClass}`
           : `questions-group-start question-company-unit-cell${targetHighlightClass}`;
         html += `<td class="${unitCellClass}">${escapeHtml(selectedOffer?.unit || '') || '—'}${selectedCommentBadge}</td>`;
       }
@@ -6098,12 +6231,12 @@ function renderQuestionsEditorTable(lotData, questionsData) {
       if (showQuantities) {
         html += `<td class="moe-cell ${showCompanyUnits ? '' : 'questions-group-start '}moe-border">${fmtNum(moeQty)}</td>`;
         if (selectedOffer?.unitMismatchInfo?.hasMismatch) {
-          html += `<td class="unit-mismatch-cell${targetHighlightClass}">${fmtNum(selectedOffer?.quantity)}${selectedCommentBadge}</td>`;
-          html += '<td class="unit-mismatch-cell">—</td>';
+          html += `<td class="${unitMismatchCellClass}${targetHighlightClass}">${fmtNum(selectedOffer?.quantity)}${selectedCommentBadge}</td>`;
+          html += `<td class="${unitMismatchCellClass}">—</td>`;
         } else if (validatedMetrics.has('qty')) {
           html += `<td class="validated-question-cell${targetHighlightClass}">${fmtNum(selectedOffer?.quantity)}${selectedCommentBadge}</td>`;
         } else if (selectedOffer?.isUnanswered) {
-          html += `<td class="ecart-unanswered${targetHighlightClass}" style="${unansweredStyle}"${unansweredTitle}>${fmtNum(selectedOffer?.quantity)}${selectedCommentBadge}</td>`;
+          html += `<td class="${unansweredCellClass}${targetHighlightClass}" style="${unansweredStyle}"${unansweredTitle}>${fmtNum(selectedOffer?.quantity)}${selectedCommentBadge}</td>`;
         } else {
           const qtyDeviation = formatDeltaPct(moeQty, selectedOffer?.quantity);
           const qtyDeviationClass = Number.isFinite(qtyDeviation) ? getDeviationClass(qtyDeviation, thresholds.qty) : '';
@@ -6115,12 +6248,12 @@ function renderQuestionsEditorTable(lotData, questionsData) {
       if (showUnitPrices) {
         html += `<td class="moe-cell questions-group-start">${fmtEuro(moePU)}</td>`;
         if (selectedOffer?.unitMismatchInfo?.hasMismatch) {
-          html += `<td class="unit-mismatch-cell${targetHighlightClass}">${fmtEuro(selectedOffer?.unit_price)}${selectedCommentBadge}</td>`;
-          html += '<td class="unit-mismatch-cell">—</td>';
+          html += `<td class="${unitMismatchCellClass}${targetHighlightClass}">${fmtEuro(selectedOffer?.unit_price)}${selectedCommentBadge}</td>`;
+          html += `<td class="${unitMismatchCellClass}">—</td>`;
         } else if (validatedMetrics.has('price')) {
           html += `<td class="validated-question-cell${targetHighlightClass}">${fmtEuro(selectedOffer?.unit_price)}${selectedCommentBadge}</td>`;
         } else if (selectedOffer?.isUnanswered) {
-          html += `<td class="ecart-unanswered${targetHighlightClass}" style="${unansweredStyle}"${unansweredTitle}>${fmtEuro(selectedOffer?.unit_price)}${selectedCommentBadge}</td>`;
+          html += `<td class="${unansweredCellClass}${targetHighlightClass}" style="${unansweredStyle}"${unansweredTitle}>${fmtEuro(selectedOffer?.unit_price)}${selectedCommentBadge}</td>`;
         } else {
           const puDeviation = formatDeltaPct(moePU, selectedOffer?.unit_price);
           const puDeviationClass = Number.isFinite(puDeviation) ? getDeviationClass(puDeviation, thresholds.price) : '';
@@ -6134,7 +6267,7 @@ function renderQuestionsEditorTable(lotData, questionsData) {
         if (validatedMetrics.has('amount')) {
           html += `<td class="validated-question-cell${targetHighlightClass}">${fmtEuro(selectedOffer?.total)}${selectedCommentBadge}</td>`;
         } else if (selectedOffer?.isUnanswered) {
-          html += `<td class="ecart-unanswered${targetHighlightClass}" style="${unansweredStyle}"${unansweredTitle}>${fmtEuro(selectedOffer?.total)}${selectedCommentBadge}</td>`;
+          html += `<td class="${unansweredCellClass}${targetHighlightClass}" style="${unansweredStyle}"${unansweredTitle}>${fmtEuro(selectedOffer?.total)}${selectedCommentBadge}</td>`;
         } else {
           const amountDeviation = formatDeltaPct(moeTotal, selectedOffer?.total);
           const amountDeviationClass = Number.isFinite(amountDeviation) ? getDeviationClass(amountDeviation, thresholds.amount) : '';
@@ -6148,7 +6281,7 @@ function renderQuestionsEditorTable(lotData, questionsData) {
           const commentBadge = offerCommentBadgeHtml(offer.comment, offer.color, offer.name);
           const highlightClass = targetCompany && offer.company_id == targetCompany ? ' target-company-highlight' : '';
           const unitCellClass = offer.unitMismatchInfo?.hasMismatch
-            ? `unit-mismatch-cell questions-group-start${highlightClass}`
+            ? `${unitMismatchCellClass} questions-group-start${highlightClass}`
             : `questions-group-start question-company-unit-cell${highlightClass}`;
           html += `<td class="${unitCellClass}">${escapeHtml(offer.unit || '') || '—'}${commentBadge}</td>`;
         }
@@ -6162,13 +6295,13 @@ function renderQuestionsEditorTable(lotData, questionsData) {
           const highlightClass = targetCompany && offer.company_id == targetCompany ? ' target-company-highlight' : '';
           const isTargetOffer = targetCompany && Number(offer.company_id) === Number(targetCompany);
           if (offer.unitMismatchInfo?.hasMismatch) {
-            html += `<td class="unit-mismatch-cell${highlightClass}">${fmtNum(offer.quantity)}${commentBadge}</td>`;
+            html += `<td class="${unitMismatchCellClass}${highlightClass}">${fmtNum(offer.quantity)}${commentBadge}</td>`;
           } else if (isTargetOffer && validatedMetrics.has('qty')) {
             html += `<td class="validated-question-cell${highlightClass}">${fmtNum(offer.quantity)}${commentBadge}</td>`;
           } else if (offer.isUnanswered) {
-            const sty = unansweredStyleStr(unansweredConfig.color);
-            const titleA = unansweredConfig.comment ? ` title="${escapeHtml(unansweredConfig.comment)}"` : '';
-            html += `<td class="ecart-unanswered${highlightClass}" style="${sty}"${titleA}>${fmtNum(offer.quantity)}${commentBadge}</td>`;
+            const sty = unansweredCellStyle;
+            const titleA = unansweredCellTitle;
+            html += `<td class="${unansweredCellClass}${highlightClass}" style="${sty}"${titleA}>${fmtNum(offer.quantity)}${commentBadge}</td>`;
           } else {
             const deviation = moeQty > 0 ? ((offer.quantity - moeQty) / moeQty) * 100 : 0;
             const deviationClass = getDeviationClass(deviation, thresholds.qty);
@@ -6185,13 +6318,13 @@ function renderQuestionsEditorTable(lotData, questionsData) {
           const highlightClass = targetCompany && offer.company_id == targetCompany ? ' target-company-highlight' : '';
           const isTargetOffer = targetCompany && Number(offer.company_id) === Number(targetCompany);
           if (offer.unitMismatchInfo?.hasMismatch) {
-            html += `<td class="unit-mismatch-cell${highlightClass}">${fmtEuro(offer.unit_price)}${commentBadge}</td>`;
+            html += `<td class="${unitMismatchCellClass}${highlightClass}">${fmtEuro(offer.unit_price)}${commentBadge}</td>`;
           } else if (isTargetOffer && validatedMetrics.has('price')) {
             html += `<td class="validated-question-cell${highlightClass}">${fmtEuro(offer.unit_price)}${commentBadge}</td>`;
           } else if (offer.isUnanswered) {
-            const sty = unansweredStyleStr(unansweredConfig.color);
-            const titleA = unansweredConfig.comment ? ` title="${escapeHtml(unansweredConfig.comment)}"` : '';
-            html += `<td class="ecart-unanswered${highlightClass}" style="${sty}"${titleA}>${fmtEuro(offer.unit_price)}${commentBadge}</td>`;
+            const sty = unansweredCellStyle;
+            const titleA = unansweredCellTitle;
+            html += `<td class="${unansweredCellClass}${highlightClass}" style="${sty}"${titleA}>${fmtEuro(offer.unit_price)}${commentBadge}</td>`;
           } else {
             const deviation = moePU > 0 ? ((offer.unit_price - moePU) / moePU) * 100 : 0;
             const deviationClass = getDeviationClass(deviation, thresholds.price);
@@ -6210,9 +6343,9 @@ function renderQuestionsEditorTable(lotData, questionsData) {
           if (isTargetOffer && validatedMetrics.has('amount')) {
             html += `<td class="validated-question-cell${highlightClass}">${fmtEuro(offer.total)}${commentBadge}</td>`;
           } else if (offer.isUnanswered) {
-            const sty = unansweredStyleStr(unansweredConfig.color);
-            const titleA = unansweredConfig.comment ? ` title="${escapeHtml(unansweredConfig.comment)}"` : '';
-            html += `<td class="ecart-unanswered${highlightClass}" style="${sty}"${titleA}>${fmtEuro(offer.total)}${commentBadge}</td>`;
+            const sty = unansweredCellStyle;
+            const titleA = unansweredCellTitle;
+            html += `<td class="${unansweredCellClass}${highlightClass}" style="${sty}"${titleA}>${fmtEuro(offer.total)}${commentBadge}</td>`;
           } else {
             const deviation = moeTotal > 0 ? ((offer.total - moeTotal) / moeTotal) * 100 : 0;
             const deviationClass = getDeviationClass(deviation, thresholds.amount);
@@ -7372,7 +7505,9 @@ async function refreshCompare({ silent = false } = {}){
   // portent les seuils du projet et sont absents pour un visionneur ou une
   // entreprise : le tableau pouvait donc être colorié avec 25/10/10/25 pendant
   // que le serveur générait les questions avec de tout autres seuils.
-  const compareThresholds = effectiveDeviationThresholds();
+  // Les cases « Poser ces questions » décochées y éteignent les couleurs
+  // correspondantes (deviationThresholdsForColoring).
+  const compareThresholds = deviationThresholdsForColoring();
 
   // Séparer les items normaux (DPGF) des items ajoutés par les entreprises
   const dpgfRows = data.rows.filter(r => !r.source_company_id);
@@ -7405,14 +7540,19 @@ async function refreshCompare({ silent = false } = {}){
       let styleSansReponse = '';
       let titreSansReponse = '';
       if (sansReponse) {
-        classeQte = classePu = classeMt = 'ecart-unanswered';
-        styleSansReponse = ` style="${unansweredStyleStr(unansweredConfig.color)}"`;
-        titreSansReponse = unansweredConfig.comment
-          ? ` title="${escapeHtml(unansweredConfig.comment)}"`
-          : '';
+        // Catégorie décochée dans la config questions : pas de couleur.
+        if (compareThresholds.unanswered !== false) {
+          classeQte = classePu = classeMt = 'ecart-unanswered';
+          styleSansReponse = ` style="${unansweredStyleStr(unansweredConfig.color)}"`;
+          titreSansReponse = unansweredConfig.comment
+            ? ` title="${escapeHtml(unansweredConfig.comment)}"`
+            : '';
+        }
       } else if (getUnitMismatchInfo(r.unit, c.u, c.mt).hasMismatch) {
         // Unité incohérente : comparer des quantités n'a plus de sens.
-        classeQte = classePu = classeMt = 'unit-mismatch-cell';
+        if (compareThresholds.unitMismatch !== false) {
+          classeQte = classePu = classeMt = 'unit-mismatch-cell';
+        }
       } else {
         classeQte = deviationClass(deviationPct(r.moe?.qty, c.qty), compareThresholds.qty);
         classePu = deviationClass(deviationPct(r.moe?.pu, c.pu), compareThresholds.price);
@@ -7791,8 +7931,9 @@ function appendRowDOM(rIndex, data){
       const isUnexpected = isOfferUnexpected(moeHasTotal, o.qty, o.pu);
       const cellComment = isUnanswered && unansweredConfig.comment ? unansweredConfig.comment : (o.comment || '');
       td.innerHTML = amountCellHtml(o.qty, o.pu, cellComment, o.mt);
-      if (isUnanswered) {
-        applyUnansweredStyle(td, unansweredConfig.color);
+      // Catégorie « Réponses Oubliées » décochée : aucun marquage couleur.
+      if (isUnanswered && couleurSansReponseActive()) {
+        applyUnansweredStyle(td, couleurSansReponseActive());
         if (unansweredConfig.comment) td.title = unansweredConfig.comment;
       } else if (isUnexpected) {
         applyUnansweredStyle(td, unexpectedAnswerMarker.color);
@@ -7805,8 +7946,9 @@ function appendRowDOM(rIndex, data){
       const isUnanswered = moeHasTotal && isOfferUnanswered(o.qty, o.pu, o.mt);
       const isUnexpected = isOfferUnexpected(moeHasTotal, o.qty, o.pu);
       td.textContent = valueForCell(data, col.key);
-      if (isUnanswered) {
-        applyUnansweredStyle(td, unansweredConfig.color);
+      // Catégorie « Réponses Oubliées » décochée : aucun marquage couleur.
+      if (isUnanswered && couleurSansReponseActive()) {
+        applyUnansweredStyle(td, couleurSansReponseActive());
         if (unansweredConfig.comment) td.title = unansweredConfig.comment;
       } else if (isUnexpected) {
         applyUnansweredStyle(td, unexpectedAnswerMarker.color);
@@ -7938,6 +8080,10 @@ function recalcRowAmountsRow(r, { recompute = false } = {}){
         const isUnanswered = moeHasTotal && isOfferUnanswered(qty, pu, existingAmount);
         const isUnexpected = isOfferUnexpected(moeHasTotal, qty, pu);
         const cellComment = isUnanswered && unansweredConfig.comment ? unansweredConfig.comment : existingComment;
+        // Catégorie « Réponses Oubliées » décochée : plus de marquage couleur,
+        // on retombe sur le traitement normal de la cellule (teinte de
+        // l'entreprise comprise).
+        const sansReponseColoriee = isUnanswered && !!couleurSansReponseActive();
         let displayedAmount;
         if (shouldRecomputeCompany(c.id)) {
           displayedAmount = amountOf(qty, pu);
@@ -7946,8 +8092,8 @@ function recalcRowAmountsRow(r, { recompute = false } = {}){
           displayedAmount = frozenAmountValue(existingAmount, qty, pu);
         }
         mt.innerHTML = amountBadgeHtml(displayedAmount, cellComment);
-        if (isUnanswered) {
-          applyUnansweredStyle(mt, unansweredConfig.color);
+        if (sansReponseColoriee) {
+          applyUnansweredStyle(mt, couleurSansReponseActive());
           mt.title = unansweredConfig.comment || '';
         } else if (isUnexpected) {
           applyUnansweredStyle(mt, unexpectedAnswerMarker.color);
@@ -7959,19 +8105,19 @@ function recalcRowAmountsRow(r, { recompute = false } = {}){
         const qtyCell = getCell(r, ciQty);
         const puCell  = getCell(r, ciPu);
         if (qtyCell) {
-          if (isUnanswered) { applyUnansweredStyle(qtyCell, unansweredConfig.color); qtyCell.title = unansweredConfig.comment || ''; }
+          if (sansReponseColoriee) { applyUnansweredStyle(qtyCell, couleurSansReponseActive()); qtyCell.title = unansweredConfig.comment || ''; }
           else if (isUnexpected) { applyUnansweredStyle(qtyCell, unexpectedAnswerMarker.color); qtyCell.title = unexpectedAnswerMarker.label; }
           else { removeUnansweredStyle(qtyCell); qtyCell.title = ''; }
         }
         if (puCell)  {
-          if (isUnanswered) { applyUnansweredStyle(puCell, unansweredConfig.color); puCell.title = unansweredConfig.comment || ''; }
+          if (sansReponseColoriee) { applyUnansweredStyle(puCell, couleurSansReponseActive()); puCell.title = unansweredConfig.comment || ''; }
           else if (isUnexpected) { applyUnansweredStyle(puCell, unexpectedAnswerMarker.color); puCell.title = unexpectedAnswerMarker.label; }
           else { removeUnansweredStyle(puCell); puCell.title = ''; }
         }
         if (ciU >= 0) {
           const uCell = getCell(r, ciU);
           if (uCell) {
-            if (isUnanswered) { applyUnansweredStyle(uCell, unansweredConfig.color); uCell.title = unansweredConfig.comment || ''; }
+            if (sansReponseColoriee) { applyUnansweredStyle(uCell, couleurSansReponseActive()); uCell.title = unansweredConfig.comment || ''; }
             else if (isUnexpected) { applyUnansweredStyle(uCell, unexpectedAnswerMarker.color); uCell.title = unexpectedAnswerMarker.label; }
             else { removeUnansweredStyle(uCell); applyCompanyColumnStyle(uCell, c.id); uCell.title = ''; }
           }

@@ -10,6 +10,9 @@ import { fileURLToPath } from 'url';
 import { query } from '../../db.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { canViewProject } from '../../utils/permissions.js';
+// Seuils et cases « Poser ces questions » : même cascade projet -> lot que
+// l'écran, pour que les couleurs du classeur soient celles du comparatif.
+import { effectiveThresholds, effectiveAskQuestions } from '../../utils/question-config.js';
 
 const router = Router();
 const __filename = fileURLToPath(import.meta.url);
@@ -25,20 +28,6 @@ router.use(requireAuth);
 const EXPORT_CURRENCY_FMT = '#,##0.00 "€"';
 const EXPORT_PERCENT_FMT = '0.00%';
 const EXPORT_QTY_FMT = '#,##0.00';
-const DEFAULT_LOT_THRESHOLDS = {
-  qty_very_low_threshold: 25,
-  qty_low_threshold: 10,
-  qty_high_threshold: 10,
-  qty_very_high_threshold: 25,
-  price_very_low_threshold: 25,
-  price_low_threshold: 10,
-  price_high_threshold: 10,
-  price_very_high_threshold: 25,
-  amount_very_low_threshold: 25,
-  amount_low_threshold: 10,
-  amount_high_threshold: 10,
-  amount_very_high_threshold: 25
-};
 /**
  * Couleurs d'écart de l'export Excel.
  *
@@ -229,50 +218,66 @@ function metricLegendLabel(metricLabel, direction, threshold) {
   return `${metricLabel} ${prefix} à ${fmtThreshold(threshold)} %`;
 }
 
-function getQuestionLegendRows(thresholds) {
+/**
+ * Lignes de légende des écarts, une par niveau et trois colonnes
+ * (quantité / PU / montant). Une métrique dont la case « Poser ces questions »
+ * est décochée n'est plus coloriée dans le tableau : sa colonne de légende
+ * reste donc vide et sans teinte, sinon la légende annoncerait des couleurs
+ * absentes du classeur.
+ */
+function getQuestionLegendRows(thresholds, askQuestions = {}) {
+  const actif = {
+    qty: askQuestions.ask_questions_qty !== false,
+    price: askQuestions.ask_questions_price !== false,
+    note: askQuestions.ask_questions_amount !== false
+  };
+  const ligne = (bg, labels) => ({
+    cells: ['qty', 'price', 'note'].map(cle => (actif[cle]
+      ? { value: labels[cle] || '', bg }
+      : { value: '', bg: null }))
+  });
   return [
-    {
+    ligne(QUESTION_EXPORT_STYLES.low.bg, {
       qty: `Quantité basse : ${fmtThreshold(thresholds.qty_low_threshold)} %`,
       price: `PU bas : ${fmtThreshold(thresholds.price_low_threshold)} %`,
-      note: '',
-      bg: QUESTION_EXPORT_STYLES.low.bg
-    },
-    {
+      note: ''
+    }),
+    ligne(QUESTION_EXPORT_STYLES.high.bg, {
       qty: `Quantité haute : ${fmtThreshold(thresholds.qty_high_threshold)} %`,
       price: `PU haut : ${fmtThreshold(thresholds.price_high_threshold)} %`,
-      note: '',
-      bg: QUESTION_EXPORT_STYLES.high.bg
-    },
-    {
+      note: ''
+    }),
+    ligne(QUESTION_EXPORT_STYLES.veryLow.bg, {
       qty: `Quantité anormalement basse : < -${fmtThreshold(thresholds.qty_very_low_threshold)} %`,
       price: `PU anormalement bas : < -${fmtThreshold(thresholds.price_very_low_threshold)} %`,
-      note: `Montant anormalement bas : < -${fmtThreshold(thresholds.amount_very_low_threshold)} %`,
-      bg: QUESTION_EXPORT_STYLES.veryLow.bg
-    },
-    {
+      note: `Montant anormalement bas : < -${fmtThreshold(thresholds.amount_very_low_threshold)} %`
+    }),
+    ligne(QUESTION_EXPORT_STYLES.veryHigh.bg, {
       qty: `Quantité anormalement haute : > +${fmtThreshold(thresholds.qty_very_high_threshold)} %`,
       price: `PU anormalement haut : > +${fmtThreshold(thresholds.price_very_high_threshold)} %`,
-      note: `Montant anormalement haut : > +${fmtThreshold(thresholds.amount_very_high_threshold)} %`,
-      bg: QUESTION_EXPORT_STYLES.veryHigh.bg
-    }
+      note: `Montant anormalement haut : > +${fmtThreshold(thresholds.amount_very_high_threshold)} %`
+    })
   ];
 }
 
-function getQuestionLegendSpecialRows(unansweredFill) {
+function getQuestionLegendSpecialRows(unansweredFill, askQuestions = {}) {
   return [
     {
       label: 'Article incomplet : Quantité ou prix unitaire non renseignés par l\'entreprise',
-      bg: unansweredFill || QUESTION_EXPORT_STYLES.unanswered.bg
+      bg: unansweredFill || QUESTION_EXPORT_STYLES.unanswered.bg,
+      actif: askQuestions.ask_questions_unanswered !== false
     },
     {
       label: 'Incohérence d\'unité : Unité de l\'offre différente de l\'unité MOE',
-      bg: QUESTION_EXPORT_STYLES.unitMismatch.bg
+      bg: QUESTION_EXPORT_STYLES.unitMismatch.bg,
+      actif: askQuestions.ask_questions_unit_mismatch !== false
     },
     {
       label: 'Montant incohérent : Montant de l\'article différent du produit (Quantité × Prix unitaire)',
-      bg: QUESTION_EXPORT_STYLES.amountMismatch.bg
+      bg: QUESTION_EXPORT_STYLES.amountMismatch.bg,
+      actif: askQuestions.ask_questions_offer_amount_mismatch !== false
     }
-  ];
+  ].filter(entry => entry.actif);
 }
 
 function sanitizeFilenamePart(value, fallback = 'Export') {
@@ -653,26 +658,30 @@ async function fetchLotComparisonData({ lotId, roundId, req, selectedOptionIds =
     offersByItemCompany.set(key, value);
   }
 
-  const thresholdsRes = await query('SELECT * FROM lot_threshold_config WHERE lot_id = $1', [lotId]);
-  const thresholds = { ...DEFAULT_LOT_THRESHOLDS, ...(thresholdsRes.rows[0] || {}) };
-
-  const questionConfigRes = await query(
-    `SELECT
-       CASE
-         WHEN COALESCE(lqc.unanswered_comment_override, false) THEN lqc.unanswered_comment
-         ELSE pqc.unanswered_comment
-       END AS unanswered_comment,
-       CASE
-         WHEN COALESCE(lqc.unanswered_color_override, false) THEN lqc.unanswered_color
-         ELSE pqc.unanswered_color
-       END AS unanswered_color
-     FROM lots l
-     LEFT JOIN project_question_config pqc ON pqc.project_id = l.project_id
-     LEFT JOIN lot_question_config lqc ON lqc.lot_id = l.id
-     WHERE l.id = $1`,
-    [lotId]
+  // Seuils, couleurs et cases « Poser ces questions » : MÊME cascade
+  // projet -> lot que l'écran (utils/question-config.js). L'export lisait
+  // `lot_threshold_config` brut, en ignorant les drapeaux `_override` : un lot
+  // sans override était donc colorié avec 25/10/10/25 pendant que les tableaux
+  // utilisaient les seuils du projet.
+  const projectQuestionConfigRes = await query(
+    'SELECT * FROM project_question_config WHERE project_id = $1',
+    [lot.project_id]
   );
-  const questionConfig = questionConfigRes.rows[0] || {};
+  const projectQuestionConfig = projectQuestionConfigRes.rows[0] || {};
+  const lotThresholdRes = await query('SELECT * FROM lot_threshold_config WHERE lot_id = $1', [lotId]);
+  const lotQuestionConfigRes = await query('SELECT * FROM lot_question_config WHERE lot_id = $1', [lotId]);
+  const lotQuestionConfig = lotQuestionConfigRes.rows[0] || {};
+  const thresholds = effectiveThresholds(projectQuestionConfig, lotThresholdRes.rows[0] || {});
+  const askQuestions = effectiveAskQuestions(projectQuestionConfig, lotQuestionConfig);
+  const questionConfig = {
+    unanswered_comment: lotQuestionConfig.unanswered_comment_override
+      ? lotQuestionConfig.unanswered_comment
+      : projectQuestionConfig.unanswered_comment,
+    unanswered_color: lotQuestionConfig.unanswered_color_override
+      ? lotQuestionConfig.unanswered_color
+      : projectQuestionConfig.unanswered_color,
+    ...askQuestions
+  };
 
   const generatedQuestionsParams = [lotId];
   let generatedQuestionsWhere = '';
@@ -764,6 +773,15 @@ async function buildLotComparisonWorkbook({ lot, round, items, moeByItem, compan
   };
   ws.pageSetup.printArea = `A1:${ws.getColumn(lastCol).letter}${totalRowNumber + 3}`;
   const unansweredFill = normalizeHexColor(questionConfig?.unanswered_color, QUESTION_EXPORT_STYLES.unanswered.bg);
+  // Cases « Poser ces questions » (cascade projet -> lot) : une catégorie
+  // décochée ne doit plus apparaître en couleur dans le classeur, exactement
+  // comme à l'écran.
+  const askQty = questionConfig?.ask_questions_qty !== false;
+  const askPrice = questionConfig?.ask_questions_price !== false;
+  const askAmount = questionConfig?.ask_questions_amount !== false;
+  const askUnanswered = questionConfig?.ask_questions_unanswered !== false;
+  const askUnitMismatch = questionConfig?.ask_questions_unit_mismatch !== false;
+  const askOfferAmountMismatch = questionConfig?.ask_questions_offer_amount_mismatch !== false;
 
   const baseWidths = { 1: 15.6, 2: 50.1, 3: 50.1, 4: 50.1, 5: 10.6, 6: 16.1, 7: 23, 8: 25.5 };
   for (let c = 1; c <= lastCol; c += 1) {
@@ -823,13 +841,15 @@ async function buildLotComparisonWorkbook({ lot, round, items, moeByItem, compan
     });
   });
 
-  getQuestionLegendRows(thresholds).forEach((entry, idx) => {
+  getQuestionLegendRows(thresholds, questionConfig).forEach((entry, idx) => {
     const r = 13 + idx;
-    [entry.qty, entry.price, entry.note].forEach((value, offset) => {
+    entry.cells.forEach((caseLegende, offset) => {
       const c = 2 + offset;
       const cell = ws.getCell(r, c);
-      cell.value = value;
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: entry.bg } };
+      cell.value = caseLegende.value;
+      cell.fill = caseLegende.bg
+        ? { type: 'pattern', pattern: 'solid', fgColor: { argb: caseLegende.bg } }
+        : { type: 'pattern', pattern: 'none' };
       cell.font = { name: 'Calibri', size: 16 };
       cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
       applyBorder(cell, {
@@ -841,7 +861,8 @@ async function buildLotComparisonWorkbook({ lot, round, items, moeByItem, compan
     });
   });
 
-  getQuestionLegendSpecialRows(unansweredFill).forEach((entry, idx, specials) => {
+  const specialLegendRows = getQuestionLegendSpecialRows(unansweredFill, questionConfig);
+  specialLegendRows.forEach((entry, idx, specials) => {
     const r = 17 + idx;
     ws.mergeCells(r, 2, r, 4);
     for (let c = 2; c <= 4; c += 1) {
@@ -858,6 +879,17 @@ async function buildLotComparisonWorkbook({ lot, round, items, moeByItem, compan
       });
     }
   });
+  // Les cas particuliers décochés libèrent des lignes de la légende : on les
+  // vide, sinon le gabarit laisserait une ligne bordée sans texte.
+  for (let r = 17 + specialLegendRows.length; r <= 19; r += 1) {
+    for (let c = 2; c <= 4; c += 1) {
+      const cell = ws.getCell(r, c);
+      cell.value = null;
+      cell.style = {};
+      cell.fill = { type: 'pattern', pattern: 'none' };
+      cell.border = {};
+    }
+  }
 
   addDmxLogoAboveMoe(workbook, ws, moeStartCol);
 
@@ -962,29 +994,37 @@ async function buildLotComparisonWorkbook({ lot, round, items, moeByItem, compan
         questionStyleIntents.push({ col: start + 7, styleKey: severeQuestionStyle });
       }
 
+      // Une catégorie décochée dans la config questions ne colorie plus rien :
+      // l'enchaînement des cas reste le même, seule la teinte disparaît.
       if (isUnanswered) {
-        [start, start + 1, start + 2, start + 3].forEach(col => {
-          questionStyleIntents.push({ col, styleKey: 'unanswered', options: { bg: unansweredFill } });
-        });
+        if (askUnanswered) {
+          [start, start + 1, start + 2, start + 3].forEach(col => {
+            questionStyleIntents.push({ col, styleKey: 'unanswered', options: { bg: unansweredFill } });
+          });
+        }
       } else if (unitMismatch) {
-        [start, start + 1, start + 2].forEach(col => {
-          questionStyleIntents.push({ col, styleKey: 'unitMismatch' });
-        });
+        if (askUnitMismatch) {
+          [start, start + 1, start + 2].forEach(col => {
+            questionStyleIntents.push({ col, styleKey: 'unitMismatch' });
+          });
+        }
       } else {
-        const qtyStyle = getMetricQuestionStyleKey(qtyDeviation, thresholds, 'qty');
+        const qtyStyle = askQty ? getMetricQuestionStyleKey(qtyDeviation, thresholds, 'qty') : null;
         if (qtyStyle) {
           questionStyleIntents.push({ col: start + 1, styleKey: qtyStyle });
           questionStyleIntents.push({ col: start + 4, styleKey: qtyStyle });
         }
-        const priceStyle = getMetricQuestionStyleKey(puDeviation, thresholds, 'price');
+        const priceStyle = askPrice ? getMetricQuestionStyleKey(puDeviation, thresholds, 'price') : null;
         if (priceStyle) {
           questionStyleIntents.push({ col: start + 2, styleKey: priceStyle });
           questionStyleIntents.push({ col: start + 5, styleKey: priceStyle });
         }
         if (amountMismatch) {
-          questionStyleIntents.push({ col: start + 3, styleKey: 'amountMismatch' });
+          if (askOfferAmountMismatch) {
+            questionStyleIntents.push({ col: start + 3, styleKey: 'amountMismatch' });
+          }
         } else {
-          const amountStyle = getMetricQuestionStyleKey(amountDeviation, thresholds, 'amount');
+          const amountStyle = askAmount ? getMetricQuestionStyleKey(amountDeviation, thresholds, 'amount') : null;
           if (amountStyle) {
             questionStyleIntents.push({ col: start + 3, styleKey: amountStyle });
           }
@@ -3887,3 +3927,7 @@ router.post('/send-email', async (req, res) => {
 });
 
 export default router;
+
+// Exposés pour les tests : le coloriage du classeur n'est vérifiable que par
+// ces fonctions, un export complet demandant une base.
+export { getQuestionLegendRows, getQuestionLegendSpecialRows, getDeviationLevel };

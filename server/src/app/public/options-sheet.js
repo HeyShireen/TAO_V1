@@ -755,7 +755,7 @@ function renderOptionsCompareTable(companies, entrepriseMode, thresholds = null)
   if (!head || !body) return;
   // Mêmes seuils que le comparatif principal ; relus si l'appelant n'en
   // fournit pas (la fonction est aussi appelée hors de refreshCompare).
-  const seuils = thresholds || readDeviationThresholds();
+  const seuils = thresholds || deviationThresholdsForColoring();
   head.innerHTML = '';
   body.innerHTML = '';
 
@@ -824,13 +824,18 @@ function renderOptionsCompareTable(companies, entrepriseMode, thresholds = null)
       let styleSansReponse = '';
       let titreSansReponse = '';
       if (sansReponse) {
-        classeQte = classePu = classeMt = 'ecart-unanswered';
-        styleSansReponse = ` style="${unansweredStyleStr(unansweredConfig.color)}"`;
-        titreSansReponse = unansweredConfig.comment
-          ? ` title="${escapeHtml(unansweredConfig.comment)}"`
-          : '';
+        // Catégorie décochée dans la config questions : pas de couleur.
+        if (seuils.unanswered !== false) {
+          classeQte = classePu = classeMt = 'ecart-unanswered';
+          styleSansReponse = ` style="${unansweredStyleStr(unansweredConfig.color)}"`;
+          titreSansReponse = unansweredConfig.comment
+            ? ` title="${escapeHtml(unansweredConfig.comment)}"`
+            : '';
+        }
       } else if (getUnitMismatchInfo(item.unit, offUnit, mt).hasMismatch) {
-        classeQte = classePu = classeMt = 'unit-mismatch-cell';
+        if (seuils.unitMismatch !== false) {
+          classeQte = classePu = classeMt = 'unit-mismatch-cell';
+        }
       } else {
         classeQte = deviationClass(deviationPct(item.moe_qty, off?.qty), seuils.qty);
         classePu = deviationClass(deviationPct(item.moe_unit_price, off?.unit_price), seuils.price);

@@ -3,26 +3,22 @@ import express from 'express';
 import { query, pool } from '../../db.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { canEditProject, canViewProject } from '../../utils/permissions.js';
+// Seuils, cases « Poser ces questions » et cascade projet -> lot : partagés
+// avec les exports, qui recalculaient (mal) les mêmes règles.
+import {
+  DEFAULT_LOT_THRESHOLDS,
+  LOT_THRESHOLD_FIELDS,
+  DEFAULT_ASK_QUESTIONS,
+  ASK_QUESTION_FIELDS,
+  normalizeThreshold,
+  normalizeAskFlag,
+  effectiveThresholds,
+  effectiveAskQuestions
+} from '../../utils/question-config.js';
 
 const router = express.Router();
 router.use(requireAuth);
 
-const DEFAULT_LOT_THRESHOLDS = {
-  qty_very_low_threshold: 25,
-  qty_low_threshold: 10,
-  qty_high_threshold: 10,
-  qty_very_high_threshold: 25,
-  price_very_low_threshold: 25,
-  price_low_threshold: 10,
-  price_high_threshold: 10,
-  price_very_high_threshold: 25,
-  amount_very_low_threshold: 25,
-  amount_low_threshold: 10,
-  amount_high_threshold: 10,
-  amount_very_high_threshold: 25
-};
-
-const LOT_THRESHOLD_FIELDS = Object.keys(DEFAULT_LOT_THRESHOLDS);
 const DEFAULT_QUESTION_CONFIG = {
   question_qty_very_low: 'Pourquoi la quantité est-elle bien inférieure à la MOE ?',
   question_qty_low: 'Pourquoi la quantité est-elle inférieure à la MOE ?',
@@ -44,35 +40,6 @@ Object.assign(DEFAULT_QUESTION_CONFIG, {
   question_unit_mismatch: 'Pourquoi l\'unité de chiffrage est-elle différente de l\'unité MOE ({unit}) ?'
 });
 const QUESTION_CONFIG_FIELDS = Object.keys(DEFAULT_QUESTION_CONFIG);
-
-// Cases "poser ces questions" par catégorie (cascade projet -> override lot)
-const DEFAULT_ASK_QUESTIONS = {
-  ask_questions_qty: true,
-  ask_questions_price: true,
-  ask_questions_amount: true,
-  ask_questions_unanswered: true,
-  ask_questions_unit_mismatch: true,
-  ask_questions_offer_amount_mismatch: true
-};
-const ASK_QUESTION_FIELDS = Object.keys(DEFAULT_ASK_QUESTIONS);
-
-function normalizeAskFlag(value, fallback) {
-  if (value === true || value === false) return value;
-  if (value === 'true' || value === 1 || value === '1') return true;
-  if (value === 'false' || value === 0 || value === '0') return false;
-  return Boolean(fallback);
-}
-
-function effectiveAskQuestions(projectConfig, lotConfig = {}) {
-  const out = {};
-  ASK_QUESTION_FIELDS.forEach(field => {
-    out[field] = lotConfig?.[`${field}_override`]
-      ? normalizeAskFlag(lotConfig[field], projectConfig[field] ?? DEFAULT_ASK_QUESTIONS[field])
-      : normalizeAskFlag(projectConfig[field], DEFAULT_ASK_QUESTIONS[field]);
-    out[`${field}_override`] = Boolean(lotConfig?.[`${field}_override`]);
-  });
-  return out;
-}
 
 /**
  * Taux de tolérance effectif, en % du total MOE du lot (cascade projet → lot).
@@ -103,12 +70,6 @@ function normalizeTolerance(value, fallback = 0) {
   return Math.min(nombre, 100);
 }
 
-function normalizeThreshold(value, fallback) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return fallback;
-  return Math.max(0, number);
-}
-
 function normalizeQuestionText(value, fallback) {
   const text = String(value ?? '').trim();
   return text || fallback;
@@ -131,17 +92,6 @@ async function getProjectQuestionConfig(projectId, client = { query }) {
     );
   }
   return { ...DEFAULT_LOT_THRESHOLDS, ...DEFAULT_QUESTION_CONFIG, ...DEFAULT_ASK_QUESTIONS, ...config.rows[0] };
-}
-
-function effectiveThresholds(projectConfig, lotConfig = {}) {
-  const out = {};
-  LOT_THRESHOLD_FIELDS.forEach(field => {
-    out[field] = lotConfig?.[`${field}_override`]
-      ? normalizeThreshold(lotConfig[field], projectConfig[field] ?? DEFAULT_LOT_THRESHOLDS[field])
-      : normalizeThreshold(projectConfig[field], DEFAULT_LOT_THRESHOLDS[field]);
-    out[`${field}_override`] = Boolean(lotConfig?.[`${field}_override`]);
-  });
-  return out;
 }
 
 function effectiveQuestions(projectConfig, lotConfig = {}) {
@@ -456,11 +406,24 @@ router.get('/project/:projectId/lot-thresholds', requireManager, async (req, res
        ORDER BY l.sort_order ASC, l.id ASC`,
       [projectId]
     );
+    // Cases « Poser ces questions » par lot : elles décident aussi des couleurs
+    // des tableaux, qui sont rendus à partir de cette réponse.
+    const lotQuestionRes = await query(
+      `SELECT lqc.*
+       FROM lots l
+       JOIN lot_question_config lqc ON lqc.lot_id = l.id
+       WHERE l.project_id = $1`,
+      [projectId]
+    );
+    const lotQuestionByLot = new Map(
+      lotQuestionRes.rows.map(row => [Number(row.lot_id), row])
+    );
     const lots = lotsRes.rows.map(row => ({
       lot_id: row.lot_id,
       code: row.code,
       name: row.name,
-      ...effectiveThresholds(projectConfig, row)
+      ...effectiveThresholds(projectConfig, row),
+      ...effectiveAskQuestions(projectConfig, lotQuestionByLot.get(Number(row.lot_id)) || {})
     }));
 
     res.json({
@@ -584,7 +547,18 @@ router.get('/lot/:lotId/effective-thresholds', async (req, res) => {
       'SELECT * FROM lot_threshold_config WHERE lot_id = $1',
       [lotId]
     );
-    res.json(effectiveThresholds(projectConfig, lotConfig.rows[0] || {}));
+    // Les cases « Poser ces questions » voyagent avec les seuils : elles
+    // décident aussi des COULEURS affichées, et c'est la seule route de
+    // configuration ouverte à un visionneur ou à une entreprise — qui ne
+    // chargent jamais la configuration du projet.
+    const lotQuestionConfig = await query(
+      'SELECT * FROM lot_question_config WHERE lot_id = $1',
+      [lotId]
+    );
+    res.json({
+      ...effectiveThresholds(projectConfig, lotConfig.rows[0] || {}),
+      ...effectiveAskQuestions(projectConfig, lotQuestionConfig.rows[0] || {})
+    });
   } catch (err) {
     console.error('Erreur recuperation des seuils effectifs du lot:', err);
     res.status(500).json({ error: 'Impossible de récupérer les seuils' });

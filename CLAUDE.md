@@ -18,7 +18,7 @@ npm run demo:seed  # données de démo
 
 Variables critiques (le démarrage échoue sinon, via `security-init.js`) : `DATABASE_URL`, `JWT_SECRET`. Fréquentes : `ALLOWED_ORIGINS` (obligatoire en prod), `REDIS_URL`, `EMAIL_USER`/`EMAIL_PASS`, `HTTPS_PROXY`, `DB_SSL`.
 
-**Pas de lint ni de typecheck.** `npm test` (`node --test tests/*.test.js`) lance ~98 tests, tous sans base de données sauf le premier :
+**Pas de lint ni de typecheck.** `npm test` (`node --test tests/*.test.js`) lance ~112 tests, tous sans base de données sauf le premier :
 
 - `multitenancy.integration.test.js` — intégration PostgreSQL, ignoré par défaut (triple garde-fou anti-prod : `ALLOW_TEST_DATABASE` + `TEST_DATABASE_CONFIRM_TARGET`) ;
 - `tenant-utils.test.js` — hôte DEMO, cookies, contextes tenant ;
@@ -27,6 +27,7 @@ Variables critiques (le démarrage échoue sinon, via `security-init.js`) : `DAT
 - `import-offer.test.js` / `import-dpgf.test.js` — **moteur d'import de bout en bout** : matching séquentiel, postes ajoutés, lignes de total ignorées, résolution de l'entreprise, replace vs update, ce qui est réellement écrit en base. `runImportWithRows` accepte une connexion injectée (`client`) : les tests passent le double de `tests/helpers/faux-pg-import.js`, qui joue les requêtes SQL et **refuse toute requête inconnue** — ajouter une requête à l'import fait donc échouer les tests jusqu'à ce qu'elle soit déclarée dans le double ;
 - `import-options.test.js` — détection des sections OPTIONS / VARIANTES / PSE (`splitOptionRows`), exécutée avant tout matching et partagée avec les pastilles de l'aperçu ;
 - `company-scope.test.js` — restriction `entreprise` (voir ci-dessous) ;
+- `question-config.test.js` — cascade projet → lot des seuils d'écart et des cases « Poser ces questions » (`utils/question-config.js`), plus la légende de l'export comparatif : c'est ce qui décide des questions ET des couleurs ;
 - `email.test.js` — envoi d'e-mails ;
 - `rate-limit-store.test.js` — store partagé de rate limiting.
 
@@ -86,6 +87,8 @@ Piège connu : `multer` casse le contexte tenant sur les imports, d'où le wrapp
 Config en cascade : `project_question_config` (seuils globaux + textes) → overrides par lot dans `lot_threshold_config` / `lot_question_config` (colonnes `*_override`, flag calculé côté serveur en comparant à la valeur projet). La génération (`POST /api/question-config/lot/:lotId/generate`) est une **synchronisation** : au plus une question par métrique (qty/price/amount), suppression des questions obsolètes, préservation de `manual_edited`. Après tout changement de seuils, il faut re-générer pour resynchroniser.
 
 Cases « Poser ces questions » par catégorie (migration 044) : 6 booléens `ask_questions_{qty,price,amount,unanswered,unit_mismatch,offer_amount_mismatch}` au niveau projet, avec override par lot, résolus par `effectiveAskQuestions()`. Catégorie décochée = plus de génération, et les fiches auto non éditées du type sont supprimées à la régénération.
+
+**Ces cases commandent aussi les COULEURS**, pas seulement la génération : une catégorie décochée ne colorie plus rien, ni dans le comparatif, ni dans l'onglet questions, ni dans la grille de saisie, ni dans l'export Excel (légendes comprises). La cascade projet → lot des seuils et des cases vit dans `utils/question-config.js` (`effectiveThresholds`, `effectiveAskQuestions`) — **source unique**, partagée par `questions/config.js` et `exports/index.js` ; côté front, tout coloriage passe par `deviationThresholdsForColoring()`, qui renvoie `null` pour une métrique décochée. `GET /question-config/lot/:lotId/effective-thresholds` transporte seuils **et** cases : c'est la seule route de configuration ouverte à un `visionneur` ou une `entreprise`.
 
 **Statuts de `generated_questions.status`** : `pending`, `answered`, `validated`, `dismissed`. ⚠️ `validated` (posé par `PUT /question-config/question/:id/validate`, `questions/config.js`) **n'est documenté dans aucune migration** — le commentaire de la migration 004 ne liste que les trois autres — et **aucune contrainte `CHECK` ne valide la colonne**. La suppression d'une question est un *soft delete* : `status='dismissed'` + `manual_edited=true`.
 
